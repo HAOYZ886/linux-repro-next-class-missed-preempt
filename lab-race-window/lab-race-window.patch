@@ -1,0 +1,109 @@
+Subject: [LAB ONLY] force the sched_balance_newidle window and the next_class race
+
+Apply to a pristine 704069649b5b worktree.  This is a reproduction recipe,
+NOT a fix; do not mix it with the real patch.
+
+Four changes:
+
+  1) kernel/sched/core.c move_queued_task():
+       deactivate_task(rq, p, DEQUEUE_NOCLOCK);
+       rq->next_class = rq->donor->sched_class;   // bug under test
+       set_task_cpu(p, new_cpu);
+
+  2) kernel/sched/core.c ttwu_queue_wakelist():
+       if (0 && sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) ...
+     Force direct remote enqueue.  Without this, a wakeup aimed at an empty
+     rq goes through the wake_list and is activated by the target CPU's IPI
+     handler only after __schedule() re-enables IRQs, i.e. after the race
+     window has already closed.
+
+  3) kernel/sched/fair.c sched_balance_newidle():
+       rq_unpin_lock(this_rq, rf);
+       goto here;                 // LAB: skip the sd/overload/avg_idle gate
+       ...
+       here:                      // LAB: label before the blocked-averages block
+
+     This is the condition that is easy to miss: the unlocked window only
+     exists when sched_balance_newidle() passes
+         get_rd_overloaded(rd) && avg_idle >= sd->max_newidle_lb_cost
+     (the bail condition is "!get_rd_overloaded(rd) || avg_idle < cost"),
+     otherwise it does "goto out" before raw_spin_rq_unlock().  The lab
+     trace shows rd_overloaded=1 but avg_idle=995609 <
+     sd_max_newidle_lb_cost=35526708, so the gate bailed.  Caution: that
+     cost is inflated by our own mdelay(50) -- t0 is taken before the delay,
+     so the first domain_cost includes it and update_newidle_cost() records
+     it as the new max.  A clean kernel measures the real balance cost; do
+     not conclude from this trace that the natural window never exists.
+     The bypass is for reproducibility only.  Lab only.
+
+  4) kernel/sched/fair.c sched_balance_newidle():
+       this_rq->next_class = &fair_sched_class;
+       raw_spin_rq_unlock(this_rq);
+       mdelay(50);                // LAB: widen the unlocked window
+     plus: #include <linux/delay.h>
+
+Captured trace landmarks (see puzzle.md):
+  wup rq_cpu=A next_before=fair -> rt           (R promotion)
+  wup rq_cpu=A next_before=rt proc_class=fair   (T enqueue)
+  sched_migrate_task orig_cpu=A dest_cpu=C      (T move, bug line runs on A)
+  ~50ms later: pntf_ret retval=0 next_class=fair on A (miss)
+  reschedule_entry vector=253 after the switch  (pending IPI is a no-op)
+  R runs only after the next stopper SIGCONT    (> timeout)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2437,6 +2437,7 @@
+ 	lockdep_assert_rq_held(rq);
+ 
+ 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
++	rq->next_class = rq->donor->sched_class;
+ 	set_task_cpu(p, new_cpu);
+ 	rq_unlock(rq, rf);
+ 
+@@ -3874,7 +3875,8 @@
+ 
+ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
+ {
+-	if (sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) {
++	/* LAB: force direct remote enqueue so the wake lands inside the window. */
++	if (0 && sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) {
+ 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
+ 		__ttwu_queue_wakelist(p, cpu, wake_flags);
+ 		return true;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -34,6 +34,7 @@
+ #include <linux/topology.h>
+ #include <linux/sched/clock.h>
+ #include <linux/sched/cond_resched.h>
++#include <linux/delay.h>		/* LAB: mdelay() */
+ #include <linux/sched/cputime.h>
+ #include <linux/sched/isolation.h>
+ #include <linux/sched/nohz.h>
+@@ -12897,6 +12898,7 @@
+ 	 * re-start the picking loop.
+ 	 */
+ 	rq_unpin_lock(this_rq, rf);
++	goto here;
+ 
+ 	sd = rcu_dereference_sched_domain(this_rq->sd);
+ 	if (!sd)
+@@ -12908,7 +12910,7 @@
+ 		update_next_balance(sd, &next_balance);
+ 		goto out;
+ 	}
+-
++here:
+ 	/*
+ 	 * Include sched_balance_update_blocked_averages() in the cost
+ 	 * calculation because it can be quite costly -- this ensures we skip
+@@ -12919,6 +12921,7 @@
+ 
+ 	this_rq->next_class = &fair_sched_class;
+ 	raw_spin_rq_unlock(this_rq);
++	mdelay(50);			/* LAB: widen the unlocked window */
+ 
+ 	for_each_domain(this_cpu, sd) {
+ 		u64 domain_cost;

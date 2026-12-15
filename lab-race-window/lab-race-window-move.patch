@@ -1,0 +1,82 @@
+Subject: [LAB ONLY] move-based variant: sched_balance_newidle window + next_class race
+
+Apply to a pristine 704069649b5b worktree.  Counterpart of
+race_newidle_move.c.  This variant does NOT change
+ttwu_queue_wakelist(): the rt promotion is produced by move_queued_task()
+itself, by moving an RT task onto the target rq.
+
+Changes:
+
+  1) kernel/sched/core.c move_queued_task():
+       deactivate_task(rq, p, DEQUEUE_NOCLOCK);
+       rq->next_class = rq->donor->sched_class;   // bug under test
+       set_task_cpu(p, new_cpu);
+
+  2) kernel/sched/fair.c sched_balance_newidle(): force/widen the window
+       rq_unpin_lock(this_rq, rf);
+       goto here;                 // LAB: skip the sd/overload/avg_idle gate
+       ...
+       here:
+       this_rq->next_class = &fair_sched_class;
+       raw_spin_rq_unlock(this_rq);
+       mdelay(50);                // LAB: widen the unlocked window
+     plus #include <linux/delay.h>.
+
+     The pass condition is get_rd_overloaded(rd) &&
+     avg_idle >= sd->max_newidle_lb_cost; otherwise the function does
+     "goto out" before the unlock.  Caution: the mdelay is counted into the
+     first domain_cost (t0 is taken before it), so it inflates
+     sd->max_newidle_lb_cost and max_idle_balance_cost.  Lab only.
+
+The harness needs five distinct CPUs: A target, B harness, C R home,
+D T home, E T sink.  Disable RT throttling first:
+    echo -1 > /proc/sys/kernel/sched_rt_runtime_us
+or the spinners are throttled and R/T start running on C/D.
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2437,6 +2437,7 @@
+ 	lockdep_assert_rq_held(rq);
+ 
+ 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
++	rq->next_class = rq->donor->sched_class;
+ 	set_task_cpu(p, new_cpu);
+ 	rq_unlock(rq, rf);
+ 
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -34,6 +34,7 @@
+ #include <linux/topology.h>
+ #include <linux/sched/clock.h>
+ #include <linux/sched/cond_resched.h>
++#include <linux/delay.h>		/* LAB: mdelay() */
+ #include <linux/sched/cputime.h>
+ #include <linux/sched/isolation.h>
+ #include <linux/sched/nohz.h>
+@@ -12897,6 +12898,7 @@
+ 	 * re-start the picking loop.
+ 	 */
+ 	rq_unpin_lock(this_rq, rf);
++	goto here;
+ 
+ 	sd = rcu_dereference_sched_domain(this_rq->sd);
+ 	if (!sd)
+@@ -12908,7 +12910,7 @@
+ 		update_next_balance(sd, &next_balance);
+ 		goto out;
+ 	}
+-
++here:
+ 	/*
+ 	 * Include sched_balance_update_blocked_averages() in the cost
+ 	 * calculation because it can be quite costly -- this ensures we skip
+@@ -12919,6 +12921,7 @@
+ 
+ 	this_rq->next_class = &fair_sched_class;
+ 	raw_spin_rq_unlock(this_rq);
++	mdelay(50);			/* LAB: widen the unlocked window */
+ 
+ 	for_each_domain(this_cpu, sd) {
+ 		u64 domain_cost;
